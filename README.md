@@ -1,10 +1,9 @@
 <p align="center">
-<img src="docs/assets/data-harness-full.png" alt="data-harness — The controlled data-agent SDK" width="460">
+<img src="docs/assets/data-harness-full.png" alt="data-harness" width="460">
 </p>
 
 <p align="center">
-Python, not bash. Large data stays in a cache as handles, never in the prompt.<br/>
-Every run is logged — and eval-backed.
+Ask questions about tables in Python.
 </p>
 
 <p align="center">
@@ -16,29 +15,17 @@ Every run is logged — and eval-backed.
 
 ---
 
-Most data-agent tooling makes you pick between giving a model a **shell** (unsafe, irreproducible) and **single-shot code-gen** (no state, no multi-step). `data-harness` is the controlled middle path: the model works through a constrained Python interpreter, large objects live in a `SessionCache` and are exposed as compact handle snapshots — so a 100k-row table never hits the context window — every run is recorded as an append-only session tree, and a built-in **evaluation harness** measures quality and cost across providers.
+Suppose you have 100,000 bike trips and want to know how long the longest ride took.
+The model sees the column names, a few sample rows and a variable called `trips`.
+It can run `trips["minutes"].max()` against the full table. Only the result of
+that calculation needs to come back.
 
-### Principles
+Ask which station that ride started from and the agent can use `trips` again.
+The [session cache](data_harness/data/cache.py) keeps the table available by
+name across turns. The [formatter](data_harness/data/format.py) decides which
+values fit in a message and which need a name of their own.
 
-- **Python, not bash** — one controlled execution surface: no shell side-effects, no destructive commands, reproducible runs.
-- **Handles, not payloads** — large data lives in the cache; only snapshots reach the model, so context (and cost) stay flat as data grows.
-- **Measured, not vibes** — a first-class eval harness with programmatic graders, multi-turn cases, cost, and tracked leaderboards.
-
-### Live demo
-
-[**data-harness-ui**](https://github.com/maxkskhor/data-harness-ui) is a deployed reference app built on top of this SDK: a Next.js chat workbench over a FastAPI backend, with GitHub OAuth, a per-user monthly budget against a shared key (or bring-your-own-key), CSV upload, and streamed responses with inline chart rendering — all backed by one `AsyncAgentSession` per chat. Try it live at **[data-harness-ui.vercel.app](https://data-harness-ui.vercel.app)**.
-
-### Features
-
-- **One-liner** — `ask(df, "...")` in Python, or `dh "..." data.csv` from the shell.
-- **Charts & SQL** — automatic matplotlib capture; a DuckDB / SQLAlchemy `sql_query` tool.
-- **Many providers, one key** — OpenAI, Anthropic, DeepSeek, Qwen, Google, Z.ai… via OpenRouter.
-- **MCP bridge** — connect any [MCP](https://modelcontextprotocol.io) server (Postgres, SQLite, filesystem…) and use its tools, with progressive disclosure + handle/snapshot.
-- **Production controls** — subprocess sandbox, an approval gate, and a zero-token replay cache.
-- **Evaluation** — bespoke / hard / large-data suites + WikiTableQuestions, with multi-turn cases, cost, and JSON-tracked results.
-- **Composable** — `ask`/`Chat` over `Agent` over `Harness`; async + streaming; subagents; progressive connectors.
-
----
+[Try the demo](https://data-harness-ui.vercel.app) · [Read the docs](https://maxkskhor.github.io/data-harness/) · [Compare evaluation runs](evals/results/SUMMARY.md)
 
 ## Install
 
@@ -67,7 +54,7 @@ print(result.value)     # the structured result the model computed via answer()
 result.charts           # any charts it rendered (notebook-friendly)
 ```
 
-Reach many providers through one key with [OpenRouter](https://openrouter.ai) — a `provider/model` id auto-routes there. Set `OPENROUTER_API_KEY`:
+To use [OpenRouter](https://openrouter.ai), set `OPENROUTER_API_KEY` and pass a `provider/model` ID.
 
 ```python
 ask(df, "plot revenue by month", model="deepseek/deepseek-v4-flash")
@@ -81,7 +68,7 @@ Without OpenRouter, `ask()` falls back to `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`
 
 ## Command line & demo
 
-Ask from the shell with **`dh`** (also installed as `data-harness`) — point at one or more files, or pipe CSV via stdin:
+The `dh` command also accepts CSV on standard input.
 
 ```bash
 dh "What was total revenue?" sales.csv
@@ -113,7 +100,7 @@ chat.ask("Which month was highest?")   # remembers context (shared cache + histo
 
 ## Charts & SQL
 
-matplotlib runs inside the interpreter; open figures are captured automatically as artefacts — the image bytes live on disk and never enter the message history or logs (only a path does):
+The interpreter saves open matplotlib figures to disk. The message history records their paths.
 
 ```python
 result = ask(df, "Plot revenue by region as a bar chart.")
@@ -143,15 +130,15 @@ gated = Agent.from_dataframe(df, on_code=lambda code: (print(code), True)[1]) # 
 preview = Agent.from_dataframe(df, code_only=True)                            # dry-run, never executes
 ```
 
-- **Code-replay cache** — a repeat question over the same data *schema* replays the recorded code with no model call (zero turns, zero tokens), and stays correct when the data changes.
-- **Subprocess sandbox** — interpreter code runs in a separate process with networking disabled and CPU/wall-clock limits; handles cross by value, results merge back.
-- **Approval gate** — `on_code` sees every code block before execution and can block it; `code_only=True` returns the code without running it.
-
----
+- **Replay.** A cache hit reruns saved code on the current data without calling the model. Check that the code still makes sense if the data changes but the schema stays the same.
+- **Subprocess execution.** The interpreter runs in a separate process with time limits. See [isolation limits](#sandbox-disclaimer) before using it.
+- **Review.** Use `on_code` to inspect or block a code block. The callback above prints and approves every block. Use `code_only=True` to inspect generated code without running it.
 
 ## Evaluation
 
-A first-class harness to measure how well an agent answers **real** data questions — across models, with **programmatic grading** that leans on the structured `.value` (no LLM judge needed for most cases).
+A model can give a plausible answer from the first few rows. The large-data
+suite includes questions where that shortcut gives the wrong answer. The
+grader checks the returned value against the expected result.
 
 ```python
 from data_harness.eval import evaluate_matrix, fetch_openrouter_prices, hard_suite
@@ -162,16 +149,15 @@ report = evaluate_matrix(hard_suite(), models)
 print(report.to_markdown(fetch_openrouter_prices(models)))  # accuracy / turns / tokens / cost
 ```
 
-- **Suites** — `bespoke_suite()` (smoke), `hard_suite()` (multi-table joins, deep multi-step, **stateful multi-turn**), `large_data_suite()` (100k-row frames answerable only via the handle, with a **snapshot trap**), and `load_wikitablequestions()` (public table-QA, the model differentiator).
-- **Case types** — single-shot `EvalCase` and multi-turn `ConversationCase` (graded turns over one `Chat` session, testing `SessionCache` persistence).
-- **Graders** — `numeric`, `contains`, `exact`, `dataframe_equals`, `chart_produced`, `refuses`, `all_of`/`any_of`.
-- **Reporting** — leaderboards with per-model **cost**, per-category breakdowns, and `to_dict()`/`to_json()` for results tracked in `evals/results/`.
+Use `EvalCase` for a single question or `ConversationCase` to grade several
+turns in one session. The latter tests whether the agent can reuse earlier
+work. Graders can compare numbers, strings and DataFrames or check that the
+agent produced a chart.
 
-Results are committed as readable leaderboards — see [`evals/results/SUMMARY.md`](evals/results/SUMMARY.md) (a table per suite: accuracy, turns, tokens, cost).
-
-What the runs show: the structured/large/stateful suites **saturate at ~100% across recent models** — i.e. the *design* is robust (even small, cheap models handle 100k-row data via the handle for ~$0.002 and pass the snapshot trap). Model *differentiation* shows up on messy real-world data — WikiTableQuestions spreads recent models **64%→96%**. See the [Evaluation guide](https://maxkskhor.github.io/data-harness/guide/evaluation/).
-
----
+The [results](evals/results/SUMMARY.md) report accuracy, turns, tokens and cost
+by model and suite. Compare models within the same run. The
+[evaluation guide](https://maxkskhor.github.io/data-harness/guide/evaluation/)
+explains how to run the suites.
 
 ## Lower-level `Agent` and `Harness`
 
@@ -186,14 +172,14 @@ print(agent.run("Compute the mean of [1, 2, 3, 4, 5]."))
 
 | Component | Role |
 |---|---|
-| `Harness` | The ReAct loop — messages, tool dispatch, reminders, session recording |
+| `Harness` | Runs the agent loop, dispatches tools and records the session |
 | `SessionCache` | Handle-based store; keeps large objects out of message history |
 | `ProviderAdapter` | Translates provider SDK responses into harness types |
 | `python_interpreter` | The model's only execution surface |
 | `ConnectorRegistry` | Hides connector tools until the model loads them |
 | `Subagent` | Isolated worker with explicit state transfer |
 
-Async + streaming (`AsyncAgent.run_stream`), progressive **connectors**, and **subagents** are all supported — see [`examples/advanced_wiring.py`](examples/advanced_wiring.py) and the [docs](https://maxkskhor.github.io/data-harness/).
+For streaming, loading connectors on demand and passing data to subagents, see [`examples/advanced_wiring.py`](examples/advanced_wiring.py) and the [docs](https://maxkskhor.github.io/data-harness/).
 
 ---
 
@@ -212,7 +198,7 @@ uv run python -m pytest tests/ -m "not live"       # offline test suite
 
 ## Sandbox disclaimer
 
-The in-process interpreter uses AST checks and restricted globals to reduce accidental misuse — it is **not** a container sandbox. For stronger isolation use `execution="subprocess"` (separate process, no network, resource limits). Neither is hardened for untrusted input.
+The in-process interpreter uses AST checks and restricted globals to reduce accidental misuse. The subprocess option adds a process boundary and resource limits. Neither mode is hardened for untrusted input.
 
 ---
 
